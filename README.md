@@ -1,27 +1,63 @@
-# IronGate
+# 🛡️ IronGate
 
-IronGate secures the PayNest application from build to deployment. It scans code and dependencies, signs container images with Cosign + SLSA provenance + SPDX SBOM, and verifies them before they run on Kubernetes. At runtime, it detects suspicious activity with Falco (eBPF) and isolates affected workloads.
+IronGate is a DevSecOps/Cybersecurity project that follows a small payment application called **PayNest** from a code change to a running Kubernetes deployment. It answers two questions: **How can we verify that the application being deployed is the exact version that passed our checks? And how can we detect suspicious activity once it starts running?**
 
-## Architecture Split
+PayNest is a Python API that returns a fictional payment and a health status. IronGate is the system around it that tests the code, scans and signs the release, controls what can run in Kubernetes, and monitors the running application.
 
-- **Person A (Pipeline & Artifacts):** Hardened CI/CD (`.github/workflows/pr-checks.yml`, `.github/workflows/release.yml`), Gitleaks, Semgrep, Trivy, Syft SBOM, SLSA v1 provenance, and Cosign keyless signing to GHCR (`ghcr.io/poojaindiwari/irongate`).
-- **Person B (Runtime Defense):**
-  - **Admission control:** Pod Security `restricted` (`cluster/namespaces.yaml`), default-deny & allowlist NetworkPolicies (`networkpolicies/`, `runtime/demo-network.yaml`), Kyverno `ValidatingPolicy` (`policies/block-latest.yaml`, `policies/block-privileged.yaml`), and keyless `ImageValidatingPolicy` (`runtime/proof-policy.yaml.in`).
-  - **Runtime detection:** 6 MITRE ATT&CK-mapped Falco eBPF rules (`falco/custom-rules.yaml`) covering `paynest`, `paynest-demo`, and `attack-test`.
-  - **Detection-as-code & CI:** Kubernetes audit replay (`runtime/audit.py`), Falco rule validation & event replay (`runtime/test_falco_rules.py`), PR admission checks in kind (`.github/workflows/person-b-runtime.yml`), and nightly detection/posture scans (`.github/workflows/person-b-nightly.yml`).
-  - **Response:** manual containment script (`response/respond.ps1`, live-proven) and quarantine policy (`networkpolicies/isolate.yaml`). Falco Talon rules (`response/falco-talon-rules.yaml`) are drafted but not tested live, so containment is not yet automated.
-  - **Posture & metrics:** Kubescape baseline scan, Grafana security dashboard (`monitoring/grafana-dashboard.json`), and live measured metrics (`dashboard-numbers.md`).
+## How IronGate works
 
-> **Note on cloud posture (Prowler / CloudTrail):** Prowler and AWS CloudTrail are intentionally skipped in this laptop/kind build because no AWS account is provisioned.
+| Stage | What happens |
+| --- | --- |
+| **1. Check the code** | Each pull request runs application tests and security checks. These look for exposed secrets, risky code, vulnerable dependency changes, and unsafe infrastructure settings. |
+| **2. Build and scan the image** | After a change reaches `main`, GitHub Actions packages PayNest into a Docker image and pushes it to GitHub Container Registry (GHCR). Trivy scans that exact image. A HIGH or CRITICAL finding stops the release before signing. |
+| **3. Sign the release** | Cosign digitally signs the image. The pipeline also signs two records: a software bill of materials listing the packages inside the image, and a build record showing where the image came from. |
+| **4. Verify before deployment** | Kubernetes checks the approved image repository and the image’s SHA-256 digest, a fingerprint that identifies the exact release. Kyverno verifies the signature and both signed records before allowing the workload to run. |
+| **5. Monitor and respond** | Falco watches for suspicious activity in running containers. When an alert needs investigation, a PowerShell script helps an operator isolate the affected pod and preserve evidence. |
 
-## Live Security Metrics (`dashboard-numbers.md`)
+## 🤝 Team contributions
 
-| Metric | Value |
-|---|---|
-| Images signed (%) | 100% (signed digest verified with `examples/verify.sh`) |
-| Blocked deployments | 3 proven live |
-| Mean time to detect (MTTD) | < 1 second |
-| Mean time to contain (MTTC) | ~38 seconds (manual run; automated via `response/falco-talon-rules.yaml`) |
-| Detection coverage | 4/5 alerted, 5/5 stopped (Attack 3 blocked at admission) |
+| Contributor | Contribution |
+| --- | --- |
+| **Pooja — CI/CD and software supply-chain security** | Built the GitHub Actions workflows for testing, secret scanning, source-code scanning, dependency review, and infrastructure policy checks. Configured pull-request protections, investigated a container image blocked by Trivy, and updated the image so it passed the scan. Automated publishing to GHCR, SBOM generation, build provenance, and keyless signing with Cosign. Recorded the image digest and signer for independent verification. |
+| **Ajitha — Kubernetes security and runtime defense** | Verified the image signature, provenance, and SBOM, then deployed PayNest by digest and confirmed its health. Configured Kubernetes admission controls and network policies, developed six Falco detection rules, and automated admission tests and event replay in CI. Tested manual workload isolation, ran cluster configuration checks, and recorded detection and containment results. |
 
-See [SIGNING-CONTRACT.md](SIGNING-CONTRACT.md) and [README-person-b.md](README-person-b.md) for setup and verification steps.
+## What the project demonstrated
+
+- **A security scan stopped a release.** Trivy found vulnerabilities in a candidate image and the signing stage did not run. After the base image was updated and unnecessary packaging tools were removed, the rebuilt image passed the scan and was signed.
+- **Pull-request checks ran before merge.** Six checks passed on the change that introduced Kubernetes and Terraform policy tests. The change was reviewed and approved before it reached `main`.
+- **Kubernetes enforced the release rules.** The signed-image admission test accepted the approved release by digest. It rejected an image referenced only by a tag and a separate image that had a digest but lacked a trusted signature.
+- **The deployed application responded.** Both the PayNest pod and the verification pod showed `1/1 Running`. A request from a separate pod reached the PayNest service and returned `{"status":"ok"}`.
+- **Runtime monitoring detected suspicious activity.** The lab recorded alerts for shell access, attempts to contact the instance metadata service, and behavior associated with cryptomining or container escape.
+
+### Results from the lab
+
+| Measurement | Recorded result |
+| --- | --- |
+| Verified release | One deployed image had a verified signature, signed build provenance, and a signed SPDX inventory listing 31 packages. |
+| Blocked deployments | Three deployment attempts were denied in the recorded live tests. |
+| Detection coverage | Four of five test scenarios generated runtime alerts. Kubernetes blocked the fifth scenario before its container could start. |
+| Detection time | Alerts appeared within roughly one second in the recorded scenarios. Scenario start times were recorded to one-second precision. |
+| Containment time | About 38 seconds from alert to pod deletion in one manually triggered run. |
+
+The demonstrated release used **GHCR and a local Kubernetes cluster**. The repository also includes Terraform configuration for AWS ECR and draft Falco Talon rules for automated response. The measured containment result came from the manual PowerShell procedure.
+
+## Technologies used
+
+| Area | Technologies | Purpose |
+| --- | --- | --- |
+| Application | Python, SQLite, `unittest` | Serve fictional payment data and test application behavior. |
+| CI/CD | GitHub Actions, GitHub pull requests and rulesets | Automate checks, require review, and control releases. |
+| Code and dependency security | Gitleaks, Semgrep, GitHub Dependency Review | Detect exposed secrets, risky code patterns, and vulnerable dependency changes. |
+| Infrastructure checks | Terraform, Checkov, Conftest, Open Policy Agent (Rego) | Validate infrastructure configuration and test security rules against allowed and denied examples. |
+| Container build and scanning | Docker Buildx, GHCR, Trivy | Build, store, and scan the PayNest image. |
+| Release verification | Syft, SPDX, SLSA provenance, Cosign | Record the image contents and build origin, then sign and verify the release. |
+| Kubernetes security | Kubernetes, kind, Helm, Kyverno, Pod Security, NetworkPolicy | Run a local cluster, verify incoming workloads, restrict privileges, and control network traffic. |
+| Runtime monitoring and response | Falco with eBPF, Kubernetes audit logs, PowerShell | Detect suspicious behavior, replay recorded events, and contain affected workloads. |
+| Security posture and reporting | Kubescape, Grafana | Scan Kubernetes configurations and provide a dashboard definition for security metrics. |
+
+## Run PayNest locally
+
+To try the application on Windows, open PowerShell in the repository root and run:
+
+```powershell
+py -3 app/paynest.py
